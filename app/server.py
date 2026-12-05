@@ -5,7 +5,9 @@
 1. POST /api/jobs 提交灰度行 → 只完成分配，不推理，单子停在 READY
    （或 QUEUED 等区 / REJECTED 退回），相当于"拿到工作区后暂停"；
 2. POST /api/jobs/<id>/resume 继续该单，跑完两层卷积后释放区段；
-3. 页面展示各单状态、原宽、实算宽度、工作区占用（含闲置字节）与分配次数。
+3. POST /api/jobs/<id>/trial 对排队单做只读试算，查出让它拿区的最少
+   暂停单与继续顺序，不推理、不改状态，响应带 state_version 供页面判过期；
+4. 页面展示各单状态、原宽、实算宽度、工作区占用（含闲置字节）与分配次数。
 """
 
 from __future__ import annotations
@@ -83,6 +85,21 @@ def create_app(workspace_bytes: int | None = None) -> Flask:
         except RuntimeError as exc:
             return jsonify({"error": str(exc)}), 409
         return jsonify(job.to_dict())
+
+    @app.post("/api/jobs/<job_id>/trial")
+    def trial_job(job_id: str):
+        """只读试算：查出让该排队单拿区的最少暂停单与继续顺序。
+
+        不推理、不改任何状态；返回结果带 state_version，前端在自动刷新
+        发现版本变化时提示"试算期间有变动，请重查"。
+        """
+        if manager.get_job(job_id) is None:
+            return jsonify({"error": "单子不存在"}), 404
+        try:
+            result = manager.run_trial(job_id)
+        except KeyError:  # pragma: no cover - 上面已挡不存在的单号
+            return jsonify({"error": "单子不存在"}), 404
+        return jsonify(result)
 
     @app.post("/api/clear")
     def clear_history():

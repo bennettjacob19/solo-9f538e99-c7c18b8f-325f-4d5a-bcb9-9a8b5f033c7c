@@ -25,6 +25,13 @@
 ------
 QUEUED（等区）→ READY（已拿区，可暂停）→ RUNNING（推理中）→ DONE
 另含终态 REJECTED（退回）。已拿到区的单子在 READY 暂停期间持续独占。
+
+拿区试算与状态版本
+------------------
+`trial_snapshot()` 导出含物理区段的只读快照，`run_trial()` 委托
+`app/trial.py` 在内存副本上枚举最少暂停单继续顺序，全程不改任何状态。
+`state_version` 在每个写动作（接单/开始推理/出分释放/清理）上自增，
+试算等只读动作不动它；页面据此判断试算结果是否已因区段或队列变动而过期。
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ from typing import Optional
 import numpy as np
 
 from . import model
+from . import trial as trial_mod
 
 _DTYPE = np.dtype(np.float64)
 _ITEM_BYTES = _DTYPE.itemsize  # 8
@@ -73,8 +81,8 @@ class Job:
         """闲置区字节：独占区段里超出本单实占需求的部分。"""
         return max(0, self.held_bytes - self.required_bytes)
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, include_region: bool = False) -> dict:
+        data = {
             "id": self.id,
             "state": self.state.value,
             "width": self.width,
@@ -87,6 +95,11 @@ class Job:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if include_region:
+            # 试算快照需要物理区段来克隆工作区布局，普通页面快照不展示
+            data["region_start"] = self.region_start
+            data["region_end"] = self.region_end
+        return data
 
 
 class WorkspaceFullError(ValueError):
@@ -112,6 +125,9 @@ class WorkspaceManager:
         self._jobs: dict[str, Job] = {}
         self._cond = threading.Condition()
         self.total_allocations = 0
+        # 工作区/队列状态版本号：任何写动作（接单、分区、继续、释放、清理）
+        # 都自增；试算是只读动作，不自增。页面据此判断试算结果是否过期。
+        self.state_version = 0
 
     # ------------------------------------------------------------------ #
     # 只读视图（加锁取快照）
@@ -129,8 +145,36 @@ class WorkspaceManager:
                 "free_bytes": self.total_bytes - used,
                 "free_regions_elements": [list(r) for r in self._free],
                 "total_allocations": self.total_allocations,
+                "state_version": self.state_version,
                 "jobs": [j.to_dict() for j in self._jobs.values()],
             }
+
+    def trial_snapshot(self) -> dict:
+        """试算专用只读快照：含物理区段与排队顺序，不改动任何状态。"""
+        with self._cond:
+            return {
+                "capacity_elements": self.capacity_elements,
+                "free_regions_elements": [list(r) for r in self._free],
+                "queue_order": [
+                    j.id for j in self._jobs.values()
+                    if j.state == JobState.QUEUED
+                ],
+                "jobs": [j.to_dict(include_region=True) for j in self._jobs.values()],
+                "state_version": self.state_version,
+            }
+
+    def run_trial(self, target_job_id: str) -> dict:
+        """只读试算：查出让目标排队单拿区的最少暂停单与继续顺序。
+
+        全程在锁内取一次快照后于内存副本上枚举，不触碰真实工作区与单据，
+        不调用 model、不做推理，因此不会拖住接单和出分。返回结果带查询时
+        的 state_version，调用方可在重查时比对是否已发生变动。
+        """
+        snap = self.trial_snapshot()
+        plan = trial_mod.plan_trial(snap, target_job_id)
+        result = plan.to_dict()
+        result["state_version"] = snap["state_version"]
+        return result
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._cond:
@@ -225,11 +269,13 @@ class WorkspaceManager:
                 job.state = JobState.REJECTED
                 job.updated_at = time.time()
                 self._jobs[job.id] = job
+                self.state_version += 1  # 新单入档（退回）也是状态变动
                 raise WorkspaceFullError(
                     f"需求 {required} 字节超过工作区上限 {self.total_bytes} 字节"
                 )
             self._jobs[job.id] = job
             self._dispatch_locked()
+            self.state_version += 1  # 新单入队/拿区，待分配队列已变动
             return job
 
     def resume(self, job_id: str) -> Job:
@@ -249,6 +295,8 @@ class WorkspaceManager:
                 self._cond.wait()
             job.state = JobState.RUNNING
             job.updated_at = time.time()
+            # 有暂停单开始推理，试算结果应判过期
+            self.state_version += 1
             in_buf, hid_buf, out_buf = self._buffers_for(job)
             width, compute_width = job.width, job.compute_width
 
@@ -264,6 +312,8 @@ class WorkspaceManager:
             job.updated_at = time.time()
             self._release_locked(job)
             self._dispatch_locked()  # 唤醒/安置排队单
+            # 区段释放与排队单重新分区，试算结果应判过期
+            self.state_version += 1
             self._cond.notify_all()
             return job
 
@@ -277,4 +327,6 @@ class WorkspaceManager:
             ]
             for jid in dead:
                 del self._jobs[jid]
+            if dead:
+                self.state_version += 1  # 单据集合变动
             self._cond.notify_all()

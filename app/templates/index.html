@@ -30,9 +30,20 @@
   .bar > div { height:100%; background:var(--run); }
   .bar .idle { background:#d4a72c; }
   .scores { font-family:ui-monospace,monospace; font-size:12px; word-break:break-all; max-width:340px; }
+  .actions { white-space:nowrap; }
+  .actions button { margin:2px 3px; }
   .hint { font-size:12px; color:#57606a; margin-top:8px; line-height:1.6; }
   #msg { font-size:13px; margin-top:8px; min-height:18px; }
   .err { color:var(--bad); } .ok { color:var(--ok); }
+  .trial-card { margin-top:16px; }
+  .trial-card h2 { display:flex; align-items:center; gap:8px; }
+  .stale { background:var(--bad); color:#fff; padding:2px 8px; border-radius:999px; font-size:12px; }
+  .trial-step { border-left:3px solid var(--run); padding:6px 10px; margin:8px 0; background:var(--bg); border-radius:0 6px 6px 0; font-size:13px; }
+  .trial-step .alloc { color:#57606a; font-size:12px; margin-top:3px; }
+  .trial-reason { line-height:1.7; }
+  .pill-small { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; color:#fff; }
+  .t-feasible { background:var(--ok); } .t-already_ready { background:var(--run); }
+  .t-infeasible { background:var(--bad); } .t-too_many_paused, .t-target_oversized { background:var(--wait); }
 </style>
 </head>
 <body>
@@ -63,6 +74,17 @@
       <div class="bar"><div id="bar" style="width:0%"></div></div>
       <div class="kv" id="ws"></div>
       <p class="hint">占用含各单的闲置区（拿到的区段比行宽更宽的部分）。</p>
+    </div>
+    <div class="card trial-card">
+      <h2>拿区试算（只读，不影响接单/出分）
+        <span id="trial-stale" class="stale" style="display:none">试算后有变动，请重查</span>
+      </h2>
+      <p class="hint" style="margin-top:0">
+        在右侧选中一张<b>排队中</b>的单，试算只从当前暂停单里选、假定每张算完再继续
+        下一张；每次释放后按原规则重新为排队单分区（借宽也计入），正在推理的单按
+        查询时占区固定保留。暂停单超过 8 张或找不到顺序时会说明原因。
+      </p>
+      <div id="trial-result" class="hint">尚未试算：请在右侧排队单行点击「试算拿区」。</div>
     </div>
   </div>
   <div class="card">
@@ -104,12 +126,90 @@ async function resume(id) {
 }
 async function clearHistory() { await fetch("/api/clear", {method:"POST"}); refresh(); }
 
+// ---- 拿区试算（只读） ----
+let trialStateVersion = null;   // 试算响应对应的工作区状态版本
+let trialTargetId = null;
+
+function markStaleIfChanged(currentVersion) {
+  const staleEl = $("trial-stale");
+  if (trialStateVersion !== null && currentVersion !== trialStateVersion) {
+    staleEl.style.display = "inline-block";
+    return true;
+  }
+  staleEl.style.display = "none";
+  return false;
+}
+
+async function trial(id) {
+  trialTargetId = id;
+  const box = $("trial-result");
+  box.className = "hint";
+  box.innerHTML = `正在为排队单 <b>${id}</b> 试算…`;
+  let data;
+  try {
+    const resp = await fetch(`/api/jobs/${id}/trial`, {method: "POST"});
+    data = await resp.json();
+    if (!resp.ok) {
+      box.className = "hint err";
+      box.textContent = "试算失败：" + (data.error || resp.status);
+      return;
+    }
+  } catch (e) {
+    box.className = "hint err";
+    box.textContent = "试算请求失败：" + e;
+    return;
+  }
+  trialStateVersion = data.state_version;
+  $("trial-stale").style.display = "none";
+  renderTrial(data);
+}
+
+function renderTrial(d) {
+  const box = $("trial-result");
+  const statusText = {
+    feasible: "找到最少暂停单顺序",
+    already_ready: "当前已能拿区",
+    infeasible: "找不到可行顺序",
+    too_many_paused: "暂停单超过上限",
+    target_oversized: "目标单超限",
+  }[d.status] || d.status;
+  let html = `<div><span class="pill-small t-${d.status}">${statusText}</span>
+    目标单 <b>${d.target_job_id}</b>，查询时暂停单 ${d.paused_count} 张</div>`;
+
+  if (d.status === "feasible" || d.status === "already_ready") {
+    if (d.status === "already_ready") {
+      html += `<p class="trial-reason">${d.reason}</p>`;
+    } else {
+      html += `<p class="trial-reason">最少需继续 <b>${d.resume_order.length}</b> 张暂停单，
+        继续顺序：${d.resume_order.map((id, i) => `<b>${i + 1}. ${id}</b>`).join(" → ")}</p>`;
+      html += d.steps.map((s, i) => `
+        <div class="trial-step">
+          第 ${i + 1} 步：继续 <b>${s.resumed_job_id}</b>，释放区段
+          [${s.released_region[0]}, ${s.released_region[1]})；
+          目标单状态：<b>${s.target_state}</b>${s.target_region ?
+            `，拿到区段 [${s.target_region[0]}, ${s.target_region[1]})` : ""}
+          ${s.allocated.length ? `<div class="alloc">本次释放后重新分区，新拿区排队单：` +
+            s.allocated.map(a => `${a.job_id}(n=${a.width}, W=${a.compute_width}, 区段[${a.region[0]},${a.region[1]}))`).join("；") + "</div>"
+            : `<div class="alloc">本次释放后无排队单新拿区</div>`}
+        </div>`).join("");
+    }
+    html += `<p class="hint">试算目标最终${d.target_compute_width !== null ?
+      `实算宽 W=${d.target_compute_width}、` : ""}区段 ${JSON.stringify(d.target_region)}（状态版本 ${d.state_version}）。</p>`;
+  } else {
+    html += `<p class="trial-reason err">${d.reason}</p>`;
+  }
+  box.className = "hint";
+  box.innerHTML = html;
+}
+
 function fmtScores(s) {
   if (!s) return "—";
   const t = s.map(v => v.toFixed(4)).join(", ");
   return t.length > 90 ? t.slice(0, 90) + " …" : t;
 }
 function render(data) {
+  // 试算结果过期检测：接单入队、区段/队列变动、有单开始推理都会推高版本号
+  markStaleIfChanged(data.state_version);
   const used = data.used_bytes, total = data.total_bytes;
   $("bar").style.width = (100 * used / total).toFixed(1) + "%";
   $("ws").innerHTML = [
@@ -126,8 +226,11 @@ function render(data) {
       <td>${j.required_bytes} / ${j.held_bytes} / ${j.idle_bytes}</td>
       <td>${j.allocations}</td>
       <td class="scores">${fmtScores(j.scores)}</td>
-      <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}</td>
-    </tr>`).join("") || `<tr><td colspan="8" style="color:#57606a">暂无单据</td></tr>`;
+      <td class="actions">
+        ${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}
+        ${j.state==="queued" ? `<button class="primary" onclick="trial('${j.id}')">试算拿区</button>` : ""}
+      </td>
+    </tr>`).join("") || `<tr><td colspan="9" style="color:#57606a">暂无单据</td></tr>`;
 }
 async function refresh() {
   try { render(await (await fetch("/api/status")).json()); } catch (e) { /* 刷新失败静默 */ }
